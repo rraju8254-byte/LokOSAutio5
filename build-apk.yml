@@ -1,0 +1,56 @@
+name: Build LokOS Auto v4.1 APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: |
+          ZIP_FILE=$(find . -maxdepth 3 -name "*LokOSAuto*.zip" | sort -r | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 3 -name "*.zip" | sort -r | head -n 1)
+          fi
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Unzipping $ZIP_FILE ..."
+            rm -rf build_src
+            unzip -o "$ZIP_FILE" -d build_src
+            APP_GRADLE=$(find build_src -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+          else
+            APP_GRADLE=$(find . -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+          fi
+
+          if [ -z "$APP_GRADLE" ]; then
+            echo "ERROR: app/build.gradle not found!"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$(dirname "$APP_GRADLE")")
+          echo "Building inside: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/LokOSAuto-v4.apk"
+
+      - name: Upload LokOSAuto APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LokOSAuto-APK
+          path: LokOSAuto-v4.apk
