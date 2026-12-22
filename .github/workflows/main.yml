@@ -1,353 +1,56 @@
-package com.anand.lokosauto
+name: Build LokOS Auto v4.2 APK
 
-import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
-import android.graphics.Path
-import android.graphics.PixelFormat
-import android.graphics.Rect
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.view.Gravity
-import android.view.LayoutInflater
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.TextView
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+on:
+  push:
+  workflow_dispatch:
 
-class LokosAccessibilityService : AccessibilityService() {
-    companion object {
-        @Volatile var instance: LokosAccessibilityService? = null
-    }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var wm: WindowManager? = null
-    private var overlay: View? = null
-    private var tvStatus: TextView? = null
-    private var btnToggle: TextView? = null
-    private val running = AtomicBoolean(false)
-    private var worker: Thread? = null
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
 
-    private data class UiNode(
-        val node: AccessibilityNodeInfo,
-        val label: String,
-        val rect: Rect,
-        val editable: Boolean
-    )
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        instance = this
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        LogStore.add("LokOS Auto Helper v4.2 connected (First Didi mode).")
-    }
+      - name: Build Debug APK
+        run: |
+          ZIP_FILE=$(find . -maxdepth 3 -name "*LokOSAuto_v4_2*.zip" | sort -r | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 3 -name "*LokOSAuto*.zip" | sort -r | head -n 1)
+          fi
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() { stopAutomation("Interrupted") }
-    override fun onDestroy() {
-        super.onDestroy()
-        stopAutomation("Destroyed")
-        hideOverlay()
-        instance = null
-    }
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Unzipping $ZIP_FILE ..."
+            rm -rf build_src
+            unzip -o "$ZIP_FILE" -d build_src
+            APP_GRADLE=$(find build_src -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+          else
+            APP_GRADLE=$(find . -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+          fi
 
-    fun stopAutomation(reason: String) {
-        running.set(false)
-        worker?.interrupt()
-        worker = null
-        LogStore.add("STOPPED: $reason")
-        updateUi(false, "ఆగింది: $reason")
-    }
+          if [ -z "$APP_GRADLE" ]; then
+            echo "ERROR: app/build.gradle not found!"
+            exit 1
+          fi
 
-    fun showOverlay() {
-        mainHandler.post {
-            if (overlay != null) return@post
-            val v = LayoutInflater.from(this).inflate(R.layout.overlay_panel, null)
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                x = 16
-                y = 220
-            }
+          PROJECT_DIR=$(dirname "$(dirname "$APP_GRADLE")")
+          echo "Building inside: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/LokOSAuto-v4.2.apk"
 
-            tvStatus = v.findViewById(R.id.tvOverlayStatus)
-            btnToggle = v.findViewById(R.id.btnOverlayToggle)
-            val handle = v.findViewById<TextView>(R.id.tvDragHandle)
-
-            btnToggle?.setOnClickListener {
-                if (running.get()) stopAutomation("User stopped") else startAutomation()
-            }
-            v.findViewById<TextView>(R.id.btnOverlayClose).setOnClickListener {
-                stopAutomation("Closed")
-                hideOverlay()
-            }
-
-            var ix = 0; var iy = 0; var tx = 0f; var ty = 0f
-            handle.setOnTouchListener { _, e ->
-                when (e.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        ix = params.x; iy = params.y; tx = e.rawX; ty = e.rawY; true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        params.x = ix - (e.rawX - tx).toInt()
-                        params.y = iy + (e.rawY - ty).toInt()
-                        try { wm?.updateViewLayout(v, params) } catch (_: Exception) {}
-                        true
-                    }
-                    else -> false
-                }
-            }
-
-            try {
-                wm?.addView(v, params)
-                overlay = v
-                updateUi(false, "Ready (1st Didi)")
-            } catch (e: Exception) {
-                LogStore.add("Overlay err: ${e.message}")
-            }
-        }
-    }
-
-    fun hideOverlay() {
-        mainHandler.post {
-            overlay?.let { try { wm?.removeView(it) } catch (_: Exception) {} }
-            overlay = null
-        }
-    }
-
-    private fun updateUi(isRun: Boolean, msg: String) {
-        mainHandler.post {
-            tvStatus?.text = msg
-            btnToggle?.text = if (isRun) "⬛ STOP" else "▶ START"
-            btnToggle?.setBackgroundResource(if (isRun) R.drawable.bg_btn_red else R.drawable.bg_btn_green)
-        }
-    }
-
-    private fun startAutomation() {
-        if (!running.compareAndSet(false, true)) return
-        val cfg = ConfigManager.load(this)
-        updateUi(true, "Starting v4.2...")
-        worker = Thread {
-            try { runLoop(cfg) } catch (e: Exception) { stopAutomation(e.message ?: "Error") }
-        }.apply { start() }
-    }
-
-    private fun runLoop(cfg: AutoConfig) {
-        val dm = resources.displayMetrics
-        val sw = dm.widthPixels
-        val sh = dm.heightPixels
-        var done = 0
-
-        while (done < cfg.repeatCount && running.get()) {
-            val nodes = collectNodes()
-            val onForm = nodes.any {
-                it.label.contains("SHG Name", true) || it.label.contains("Didi", true)
-            }
-
-            if (!onForm) {
-                val plus = nodes.firstOrNull {
-                    (it.label == "+" || it.label.contains("Add", true)) &&
-                        it.rect.left > sw * 0.6f && it.rect.top < sh * 0.35f
-                }
-                if (plus == null) {
-                    stopAutomation("+ బటన్ కనిపించలేదు")
-                    return
-                }
-                tap(plus.rect.centerX().toFloat(), plus.rect.centerY().toFloat())
-                if (!sleep(900)) return
-                findText("Ok", true)?.let {
-                    tap(it.rect.centerX().toFloat(), it.rect.centerY().toFloat())
-                    if (!sleep(900)) return
-                }
-            }
-
-            // 1. SHG Group selection (filter if provided)
-            val filter = cfg.groupFilter.trim().uppercase()
-            val shgField = collectNodes().firstOrNull {
-                it.label.contains("SHG", true) && !it.label.contains("Code", true) && it.rect.width() > 150
-            }
-            if (shgField != null) {
-                tap(shgField.rect.centerX().toFloat(), shgField.rect.centerY().toFloat())
-                if (!sleep(800)) return
-                val opt = findGroupOption(filter, sh)
-                if (opt != null) {
-                    tap(opt.rect.centerX().toFloat(), opt.rect.centerY().toFloat())
-                    if (!sleep(800)) return
-                }
-            }
-
-            // 2. Didi Name -> ALWAYS pick the FIRST valid option
-            val didiField = collectNodes().firstOrNull {
-                it.label.contains("Didi", true) && it.rect.width() > 150
-            }
-            if (didiField != null) {
-                tap(didiField.rect.centerX().toFloat(), didiField.rect.centerY().toFloat())
-                if (!sleep(800)) return
-                val firstDidi = collectNodes().firstOrNull {
-                    it.label.length >= 2 &&
-                        !it.label.contains("Select", true) &&
-                        !it.label.contains("Didi", true) &&
-                        !it.label.contains("SHG", true) &&
-                        it.rect.top > sh * 0.22f
-                }
-                if (firstDidi != null) {
-                    tap(firstDidi.rect.centerX().toFloat(), firstDidi.rect.centerY().toFloat())
-                    LogStore.add("Selected 1st Didi: ${firstDidi.label}")
-                    if (!sleep(750)) return
-                }
-            }
-
-            // 3. Continue -> Proceed -> Other -> Wage -> Submit
-            for (lbl in listOf("Continue", "Proceed", "Other", "Wage", "Submit")) {
-                val n = waitText(lbl, 4000, false) ?: continue
-                tap(n.rect.centerX().toFloat(), n.rect.centerY().toFloat())
-                if (!sleep(1000)) return
-            }
-
-            // 4. Open member card & enter Wages (950, 90, 3000) if visible
-            findText("Wages", false)?.let {
-                tap(it.rect.centerX().toFloat(), it.rect.centerY().toFloat())
-                if (!sleep(800)) return
-                fillWageInputs(cfg)
-            }
-
-            // 5. Approval & return to Members
-            findText("Send For Approval", false)?.let {
-                tap(it.rect.centerX().toFloat(), it.rect.centerY().toFloat())
-                if (!sleep(800)) return
-                findText("Ok", true)?.let { okBtn ->
-                    tap(okBtn.rect.centerX().toFloat(), okBtn.rect.centerY().toFloat())
-                    if (!sleep(800)) return
-                }
-            }
-
-            done++
-            LogStore.add("[$done/${cfg.repeatCount}] Completed")
-            updateUi(true, "Done $done/${cfg.repeatCount}")
-            if (!sleep(1500)) return
-        }
-
-        running.set(false)
-        updateUi(false, "పూర్తయింది ($done)")
-    }
-
-    private fun fillWageInputs(cfg: AutoConfig) {
-        val edits = collectNodes().filter { it.editable }
-        val values = listOf(cfg.dailyWage, cfg.avgDays, cfg.expenditure)
-        for (i in 0 until minOf(edits.size, values.size)) {
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, values[i])
-            }
-            edits[i].node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            edits[i].node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (!sleep(250)) return
-        }
-        findText("Save", true)?.let {
-            tap(it.rect.centerX().toFloat(), it.rect.centerY().toFloat())
-            sleep(900)
-        }
-    }
-
-    private fun findGroupOption(filter: String, sh: Int): UiNode? {
-        for (i in 0..8) {
-            val opts = collectNodes().filter {
-                it.label.length >= 3 &&
-                    !it.label.contains("Select", true) &&
-                    !it.label.contains("SHG", true) &&
-                    it.rect.top > sh * 0.22f
-            }
-            val hit = if (filter.isNotEmpty()) {
-                opts.firstOrNull { it.label.uppercase().contains(filter) }
-            } else {
-                opts.firstOrNull()
-            }
-            if (hit != null) return hit
-            swipe(540f, sh * 0.7f, 540f, sh * 0.35f, 350)
-            if (!sleep(650)) return null
-        }
-        return null
-    }
-
-    private fun waitText(q: String, timeout: Long, exact: Boolean): UiNode? {
-        val end = System.currentTimeMillis() + timeout
-        while (System.currentTimeMillis() < end && running.get()) {
-            val hit = findText(q, exact)
-            if (hit != null) return hit
-            if (!sleep(350)) return null
-        }
-        return null
-    }
-
-    private fun findText(q: String, exact: Boolean): UiNode? = collectNodes().firstOrNull {
-        if (exact) it.label.equals(q, true) else it.label.contains(q, true)
-    }
-
-    private fun collectNodes(): List<UiNode> {
-        val out = mutableListOf<UiNode>()
-        val root = rootInActiveWindow ?: return out
-        fun walk(n: AccessibilityNodeInfo?) {
-            if (n == null) return
-            val lbl = (n.text?.toString()?.trim() ?: "").ifEmpty {
-                n.contentDescription?.toString()?.trim() ?: ""
-            }
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            if (lbl.isNotEmpty() || n.isEditable) out.add(UiNode(n, lbl, r, n.isEditable))
-            for (i in 0 until n.childCount) walk(n.getChild(i))
-        }
-        walk(root)
-        return out
-    }
-
-    private fun tap(x: Float, y: Float) {
-        val p = Path().apply { moveTo(x, y) }
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, 70))
-            .build()
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            val ok = dispatchGesture(g, object : GestureResultCallback() {
-                override fun onCompleted(d: GestureDescription?) { latch.countDown() }
-                override fun onCancelled(d: GestureDescription?) { latch.countDown() }
-            }, null)
-            if (!ok) latch.countDown()
-        }
-        latch.await(2, TimeUnit.SECONDS)
-    }
-
-    private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, dur: Long) {
-        val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, dur))
-            .build()
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            val ok = dispatchGesture(g, object : GestureResultCallback() {
-                override fun onCompleted(d: GestureDescription?) { latch.countDown() }
-                override fun onCancelled(d: GestureDescription?) { latch.countDown() }
-            }, null)
-            if (!ok) latch.countDown()
-        }
-        latch.await(2, TimeUnit.SECONDS)
-    }
-
-    private fun sleep(ms: Long): Boolean = try {
-        var rem = ms
-        while (rem > 0 && running.get()) {
-            val c = minOf(rem, 150L)
-            Thread.sleep(c)
-            rem -= c
-        }
-        running.get()
-    } catch (_: InterruptedException) { false }
-}
+      - name: Upload LokOSAuto APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LokOSAuto-APK
+          path: LokOSAuto-v4.2.apk
